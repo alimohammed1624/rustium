@@ -1,10 +1,4 @@
-<p align="center">
-  <picture>
-    <source srcset="media/wordmark-dark.svg" media="(prefers-color-scheme: dark)">
-    <source srcset="media/wordmark-light.svg" media="(prefers-color-scheme: light)">
-    <img src="media/wordmark-light.svg" alt="rustium" width="380">
-  </picture>
-</p>
+<h1 align="center">rustium</h1>
 
 <p align="center">Real Chromium (CEF) inside a GPUI window, two ways, switchable at runtime.</p>
 
