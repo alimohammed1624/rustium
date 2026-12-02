@@ -46,9 +46,16 @@ pub struct Shared {
     pub cursor: gpui::CursorStyle,
     /// Bounds of the IME composition's first character, in view DIPs.
     pub ime_caret: Option<Rect>,
+    /// Page state reported by `STATE_SNAPSHOT_JS` (via a console message).
+    pub snapshot: Option<String>,
+    /// Number of main-frame loads that finished.
+    pub loads_finished: u64,
     /// Bumped on any change the toolbar should re-render for.
     pub generation: u64,
 }
+
+/// Console-message prefix used to ship page state from JS back to Rust.
+pub const STATE_PREFIX: &str = "__gpuicef_state__";
 
 pub type SharedRef = std::rc::Rc<RefCell<Shared>>;
 
@@ -207,6 +214,22 @@ wrap_display_handler! {
     }
 
     impl DisplayHandler {
+        fn on_console_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            _level: LogSeverity,
+            message: Option<&CefString>,
+            _source: Option<&CefString>,
+            _line: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let Some(message) = message.map(|m| m.to_string()) else { return 0 };
+            let Some(state) = message.strip_prefix(STATE_PREFIX) else { return 0 };
+            if let Ok(mut shared) = self.shared.try_borrow_mut() {
+                shared.snapshot = Some(state.to_string());
+            }
+            1 // swallow it
+        }
+
         fn on_cursor_change(
             &self,
             browser: Option<&mut Browser>,
@@ -253,6 +276,20 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _http_status_code: ::std::os::raw::c_int,
+        ) {
+            if frame.map(|f| f.is_main() != 0).unwrap_or(false) {
+                if let Ok(mut shared) = self.shared.try_borrow_mut() {
+                    shared.loads_finished += 1;
+                    shared.generation += 1;
+                }
+            }
+        }
+
         fn on_loading_state_change(
             &self,
             _browser: Option<&mut Browser>,

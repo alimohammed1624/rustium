@@ -4,6 +4,7 @@
 use crate::cef_app::{self, CONTEXT_READY, SharedRef};
 use crate::keys;
 use crate::x11::X11;
+use cef::PaintElementType;
 use cef::{ImplBrowser, ImplBrowserHost, ImplFrame, MouseButtonType, Rect, WindowInfo};
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, ImageSource,
@@ -15,7 +16,7 @@ use smallvec::smallvec;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const TOOLBAR_H: f32 = 44.0;
 
@@ -36,10 +37,52 @@ impl Mode {
     }
 }
 
-pub struct BrowserView {
+/// One CEF browser plus the state its callbacks write. The view keeps one
+/// per mode alive, so switching modes doesn't reload the page.
+struct Tab {
     shared: SharedRef,
     client: cef::Client,
     browser: Option<cef::Browser>,
+}
+
+impl Tab {
+    fn new() -> Self {
+        let shared: SharedRef = Default::default();
+        Tab {
+            client: cef_app::new_client(shared.clone()),
+            shared,
+            browser: None,
+        }
+    }
+
+    fn host(&self) -> Option<cef::BrowserHost> {
+        self.browser.as_ref().and_then(|b| b.host())
+    }
+
+    fn run_js(&self, code: &str) {
+        if let Some(frame) = self.browser.as_ref().and_then(|b| b.main_frame()) {
+            frame.execute_java_script(Some(&code.into()), Some(&"gpui-cef://state".into()), 0);
+        }
+    }
+}
+
+/// Reports scroll position and form values through a console message.
+const STATE_SNAPSHOT_JS: &str = r#"(function(){var f=[];document.querySelectorAll('input,textarea,select').forEach(function(e,i){if(e.type==='password'||e.type==='file')return;f.push((e.type==='checkbox'||e.type==='radio')?{i:i,c:e.checked}:{i:i,v:e.value});});console.log('__gpuicef_state__'+location.href+'\n'+JSON.stringify({x:scrollX,y:scrollY,f:f}));})();"#;
+
+/// Applies a snapshot (`STATE` is replaced by its JSON) to the same page.
+const STATE_RESTORE_JS: &str = r#"(function(s){var els=document.querySelectorAll('input,textarea,select');s.f.forEach(function(o){var e=els[o.i];if(!e)return;if('c' in o)e.checked=o.c;else e.value=o.v;});var go=function(){window.scrollTo(s.x,s.y);};go();setTimeout(go,50);setTimeout(go,300);})(STATE);"#;
+
+pub struct BrowserView {
+    /// The browser for the current mode.
+    tab: Tab,
+    /// The other mode's browser, kept alive but hidden.
+    other: Option<Tab>,
+    /// Mode switch waiting for the current page's state snapshot.
+    pending_switch: Option<(Mode, Instant)>,
+    /// Snapshot JSON to apply once the active tab's next main-frame load
+    /// finishes (`u64` = loads_finished baseline).
+    pending_restore: Option<(String, u64)>,
+
     /// X11 window id of the CEF child window (overlay mode).
     overlay_xid: Option<u32>,
     /// Our 24-bit X11 window that hosts the CEF child (see x11.rs).
@@ -65,9 +108,6 @@ pub struct BrowserView {
 
 impl BrowserView {
     pub fn new(start_url: String, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let shared: SharedRef = Default::default();
-        let client = cef_app::new_client(shared.clone());
-
         // Pump CEF's message loop from GPUI's main thread (~120 Hz), then let
         // the view pick up whatever the CEF callbacks wrote into `shared`.
         let pump = cx.spawn_in(window, async move |this, cx| {
@@ -97,9 +137,10 @@ impl BrowserView {
         window.focus(&content_focus);
 
         Self {
-            shared,
-            client,
-            browser: None,
+            tab: Tab::new(),
+            other: None,
+            pending_switch: None,
+            pending_restore: None,
             overlay_xid: None,
             overlay_host: None,
             mode,
@@ -158,11 +199,11 @@ impl BrowserView {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 1. Create the browser once CEF is ready and our window exists.
-        if self.browser.is_none() && CONTEXT_READY.load(Ordering::SeqCst) {
-            let url = if self.shared.borrow().url.is_empty() {
+        if self.tab.browser.is_none() && CONTEXT_READY.load(Ordering::SeqCst) {
+            let url = if self.tab.shared.borrow().url.is_empty() {
                 self.start_url.clone()
             } else {
-                self.shared.borrow().url.clone()
+                self.tab.shared.borrow().url.clone()
             };
             self.create_browser(&url, window);
             cx.notify();
@@ -174,26 +215,50 @@ impl BrowserView {
         if key != self.last_size {
             self.last_size = key;
             {
-                let mut s = self.shared.borrow_mut();
+                let mut s = self.tab.shared.borrow_mut();
                 s.view_size = (w, h);
                 s.scale = scale;
             }
-            if let Some(host) = self.browser.as_ref().and_then(|b| b.host()) {
+            if let Some(host) = self.tab.browser.as_ref().and_then(|b| b.host()) {
                 host.notify_screen_info_changed();
                 host.was_resized();
             }
             self.place_overlay(window);
         }
 
-        // 3. Pick up CEF state changes (new frame, URL, nav state).
-        let generation = self.shared.borrow().generation;
+        // 3. Mode switch: wait for the page-state snapshot (or give up).
+        if let Some((target, started)) = self.pending_switch {
+            let snapshot = self.tab.shared.borrow_mut().snapshot.take();
+            if snapshot.is_some() || started.elapsed() > Duration::from_millis(800) {
+                self.pending_switch = None;
+                self.finish_switch(target, snapshot, window);
+                cx.notify();
+            }
+        }
+
+        // 4. Restore page state once the target page has loaded.
+        if let Some((_, baseline)) = &self.pending_restore {
+            let (loads, loading) = {
+                let s = self.tab.shared.borrow();
+                (s.loads_finished, s.loading)
+            };
+            if loads > *baseline && !loading {
+                let (json, _) = self.pending_restore.take().unwrap();
+                self.tab.run_js(&STATE_RESTORE_JS.replace("STATE", &json));
+                log::info!("restored page state after load");
+            }
+        }
+
+        // 5. Pick up CEF state changes (new frame, URL, nav state).
+
+        let generation = self.tab.shared.borrow().generation;
         if generation != self.seen_generation {
             self.seen_generation = generation;
             if self.mode == Mode::Offscreen {
                 self.upload_frame(window);
             }
             if !self.url_focus.is_focused(window) {
-                let url = self.shared.borrow().url.clone();
+                let url = self.tab.shared.borrow().url.clone();
                 if !url.is_empty() {
                     self.url_input = url;
                 }
@@ -204,7 +269,7 @@ impl BrowserView {
 
     fn upload_frame(&mut self, window: &mut Window) {
         let (view, popup, popup_visible) = {
-            let mut s = self.shared.borrow_mut();
+            let mut s = self.tab.shared.borrow_mut();
             let view = std::mem::take(&mut s.frame_dirty).then(|| to_render_image(&s.frame));
             let popup = std::mem::take(&mut s.popup_dirty).then(|| to_render_image(&s.popup_frame));
             (view.flatten(), popup.flatten(), s.popup_rect.is_some())
@@ -234,7 +299,7 @@ impl BrowserView {
     fn create_browser(&mut self, url: &str, window: &mut Window) {
         let (w, h, scale) = Self::content_size(window);
         {
-            let mut s = self.shared.borrow_mut();
+            let mut s = self.tab.shared.borrow_mut();
             s.view_size = (w, h);
             s.scale = scale;
             s.frame = None;
@@ -290,8 +355,8 @@ impl BrowserView {
             background_color: 0xFFFF_FFFF,
             ..Default::default()
         };
-        let mut client = self.client.clone();
-        self.browser = cef::browser_host_create_browser_sync(
+        let mut client = self.tab.client.clone();
+        self.tab.browser = cef::browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
             Some(&url.into()),
@@ -299,9 +364,9 @@ impl BrowserView {
             None,
             None,
         );
-        self.overlay_xid = None;
         if self.mode == Mode::Overlay {
             self.overlay_xid = self
+                .tab
                 .browser
                 .as_ref()
                 .and_then(|b| b.host())
@@ -313,10 +378,10 @@ impl BrowserView {
             );
             self.place_overlay(window);
         }
-        if let Some(host) = self.browser.as_ref().and_then(|b| b.host()) {
+        if let Some(host) = self.tab.browser.as_ref().and_then(|b| b.host()) {
             host.set_focus(1);
         }
-        self.status = match (&self.browser, self.mode) {
+        self.status = match (&self.tab.browser, self.mode) {
             (None, _) => "browser creation failed".into(),
             (Some(_), Mode::Offscreen) => "CEF renders offscreen; GPUI draws each frame".into(),
             (Some(_), Mode::Overlay) => "CEF owns a native X11 child window on top of GPUI".into(),
@@ -337,48 +402,115 @@ impl BrowserView {
         }
     }
 
-    fn close_browser(&mut self, window: &mut Window) {
-        if let Some(host) = self.browser.take().and_then(|b| b.host()) {
-            host.close_browser(1);
-        }
-        self.overlay_xid = None;
-        if let (Some((x11, _)), Some(host)) = (&self.x11, self.overlay_host) {
-            x11.set_mapped(host, false);
-        }
-        self.shared.borrow_mut().frame = None;
-        self.ime_marked = None;
-        for old in [self.image.take(), self.popup_image.take()]
-            .into_iter()
-            .flatten()
-        {
-            let _ = window.drop_image(old);
-        }
-    }
-
-    fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Switch modes without reloading: snapshot the page (scroll + form
+    /// values), hide the current browser, show (or create) the other mode's
+    /// browser on the same URL and restore the snapshot there.
+    fn toggle_mode(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.overlay_supported() {
             self.status = "overlay needs X11: relaunch without --wayland".into();
             cx.notify();
             return;
         }
-        let url = self.shared.borrow().url.clone();
+        if self.pending_switch.is_some() {
+            return;
+        }
+        let target = match self.mode {
+            Mode::Offscreen => Mode::Overlay,
+            Mode::Overlay => Mode::Offscreen,
+        };
+        self.tab.shared.borrow_mut().snapshot = None;
+        self.tab.run_js(STATE_SNAPSHOT_JS);
+        self.pending_switch = Some((target, Instant::now()));
+        self.status = "saving page state…".into();
+        cx.notify();
+    }
+
+    fn finish_switch(&mut self, target: Mode, snapshot: Option<String>, window: &mut Window) {
+        // "<url>\n<json>" from STATE_SNAPSHOT_JS.
+        let (url, json) = match snapshot.as_deref().and_then(|s| s.split_once('\n')) {
+            Some((url, json)) => (url.to_string(), Some(json.to_string())),
+            None => (self.tab.shared.borrow().url.clone(), None),
+        };
+        // Error pages report chrome-error://; reload the URL the user asked for.
+        let (url, json) = if url.starts_with("chrome-error:") {
+            (self.tab.shared.borrow().url.clone(), None)
+        } else {
+            (url, json)
+        };
         let url = if url.is_empty() {
             self.start_url.clone()
         } else {
             url
         };
-        self.close_browser(window);
-        self.mode = match self.mode {
-            Mode::Offscreen => Mode::Overlay,
-            Mode::Overlay => Mode::Offscreen,
-        };
-        self.create_browser(&url, window);
+        log::info!(
+            "switching to {target:?} at {url} (state captured: {})",
+            json.is_some()
+        );
+
+        // Hide the current browser but keep it alive.
+        if let Some(host) = self.tab.host() {
+            host.set_focus(0);
+            host.was_hidden(1);
+        }
+        if self.mode == Mode::Overlay {
+            if let (Some((x11, _)), Some(host)) = (&self.x11, self.overlay_host) {
+                x11.set_mapped(host, false);
+            }
+        }
+
+        let target_tab = self.other.take().unwrap_or_else(Tab::new);
+        self.other = Some(std::mem::replace(&mut self.tab, target_tab));
+        self.mode = target;
+        self.seen_generation = 0;
+        self.ime_marked = None;
+
+        if self.tab.browser.is_none() {
+            self.create_browser(&url, window);
+            self.pending_restore = json.map(|j| (j, 0));
+        } else {
+            let (w, h, scale) = Self::content_size(window);
+            {
+                let mut s = self.tab.shared.borrow_mut();
+                s.view_size = (w, h);
+                s.scale = scale;
+            }
+            if let Some(host) = self.tab.host() {
+                host.was_hidden(0);
+                host.was_resized();
+                host.invalidate(PaintElementType::VIEW);
+                host.set_focus(1);
+            }
+            if self.mode == Mode::Overlay {
+                if let (Some((x11, _)), Some(host)) = (&self.x11, self.overlay_host) {
+                    x11.set_mapped(host, true);
+                }
+                self.place_overlay(window);
+            }
+            let (current, loads) = {
+                let s = self.tab.shared.borrow();
+                (s.url.clone(), s.loads_finished)
+            };
+            match json {
+                Some(json) if current == url => {
+                    self.tab.run_js(&STATE_RESTORE_JS.replace("STATE", &json));
+                }
+                json => {
+                    if let Some(frame) = self.tab.browser.as_ref().and_then(|b| b.main_frame()) {
+                        frame.load_url(Some(&url.as_str().into()));
+                    }
+                    self.pending_restore = json.map(|j| (j, loads));
+                }
+            }
+            self.status = match self.mode {
+                Mode::Offscreen => "CEF renders offscreen; GPUI draws each frame".into(),
+                Mode::Overlay => "CEF owns a native X11 child window on top of GPUI".into(),
+            };
+        }
         window.focus(&self.content_focus);
-        cx.notify();
     }
 
     fn host(&self) -> Option<cef::BrowserHost> {
-        self.browser.as_ref().and_then(|b| b.host())
+        self.tab.host()
     }
 
     fn navigate(&mut self, raw: &str) {
@@ -388,12 +520,17 @@ impl BrowserView {
         }
         let url = if raw.contains("://") || raw.starts_with("about:") {
             raw.to_string()
+        } else if ["localhost", "127.0.0.1", "[::1]"]
+            .iter()
+            .any(|h| raw.starts_with(h))
+        {
+            format!("http://{raw}")
         } else if raw.contains('.') && !raw.contains(' ') {
             format!("https://{raw}")
         } else {
             format!("https://duckduckgo.com/?q={}", raw.replace(' ', "+"))
         };
-        if let Some(frame) = self.browser.as_ref().and_then(|b| b.main_frame()) {
+        if let Some(frame) = self.tab.browser.as_ref().and_then(|b| b.main_frame()) {
             frame.load_url(Some(&url.as_str().into()));
         }
         self.url_input = url;
@@ -497,7 +634,7 @@ impl BrowserView {
                 }
             }
             "escape" => {
-                self.url_input = self.shared.borrow().url.clone();
+                self.url_input = self.tab.shared.borrow().url.clone();
                 self.url_select_all = false;
                 window.focus(&self.content_focus);
             }
@@ -664,7 +801,7 @@ impl EntityInputHandler for BrowserView {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         // Place the IME candidate window at the composition (view DIPs).
-        let r = self.shared.borrow().ime_caret.clone();
+        let r = self.tab.shared.borrow().ime_caret.clone();
         let (x, y, w, h) = r.map_or((0, 0, 1, 20), |r| {
             (r.x, r.y, r.width.max(1), r.height.max(1))
         });
@@ -716,7 +853,7 @@ fn button(
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (can_back, can_fwd, loading) = {
-            let s = self.shared.borrow();
+            let s = self.tab.shared.borrow();
             (s.can_go_back, s.can_go_forward, s.loading)
         };
         let url_focused = self.url_focus.is_focused(window);
@@ -732,7 +869,7 @@ impl Render for BrowserView {
         let mode = self.mode;
         let overlay_ok = self.overlay_supported();
         let (cursor, popup_rect) = {
-            let s = self.shared.borrow();
+            let s = self.tab.shared.borrow();
             (s.cursor, s.popup_rect.clone())
         };
         let entity = cx.entity();
@@ -765,14 +902,14 @@ impl Render for BrowserView {
             )
             .child(
                 button("back", "◀", can_back).on_click(cx.listener(|this, _, _, _| {
-                    if let Some(b) = &this.browser {
+                    if let Some(b) = &this.tab.browser {
                         b.go_back();
                     }
                 })),
             )
             .child(
                 button("fwd", "▶", can_fwd).on_click(cx.listener(|this, _, _, _| {
-                    if let Some(b) = &this.browser {
+                    if let Some(b) = &this.tab.browser {
                         b.go_forward();
                     }
                 })),
@@ -780,7 +917,7 @@ impl Render for BrowserView {
             .child(
                 button("reload", if loading { "✕" } else { "⟳" }, true).on_click(cx.listener(
                     |this, _, _, _| {
-                        if let Some(b) = &this.browser {
+                        if let Some(b) = &this.tab.browser {
                             if b.is_loading() != 0 {
                                 b.stop_load()
                             } else {

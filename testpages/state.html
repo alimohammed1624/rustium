@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><title>state probe</title>
+<style>body{font:20px sans-serif;margin:30px} .row{height:60px;border-bottom:1px solid #ddd;line-height:60px}</style></head>
+<body><h2>Page-state probe</h2>
+<p>Loaded at <b id=t></b> (changes on every reload)</p>
+<p><input id=name placeholder="name" size=20> <textarea id=notes rows=2 cols=30 placeholder="notes"></textarea>
+<label><input type=checkbox id=cb> remember</label></p>
+<div id=rows></div>
+<script>
+t.textContent=new Date().toISOString().slice(11,23);
+for(let i=1;i<=150;i++){const d=document.createElement('div');d.className='row';d.textContent='Row '+i;rows.appendChild(d)}
+</script></body></html>
