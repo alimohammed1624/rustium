@@ -123,6 +123,28 @@ Build needs a C++ compiler, CMake and Ninja (for CEF's
 `libcef_dll_wrapper`), plus the usual GPUI Linux libraries: xkbcommon(-x11),
 xcb, wayland, fontconfig and Vulkan.
 
+Linking needs the unversioned `libxcb.so` and `libxkbcommon-x11.so` from the
+`-dev` packages. On Debian/Ubuntu:
+
+```sh
+sudo apt install build-essential cmake ninja-build libxcb1-dev libxkbcommon-dev \
+  libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev
+```
+
+Without root, you can point the linker at the runtime libraries instead. If
+you get `unable to find library -lxcb` or `-lxkbcommon-x11`:
+
+```sh
+mkdir -p linkshim     # git-ignored
+ln -sf /usr/lib/x86_64-linux-gnu/libxcb.so.1 linkshim/libxcb.so
+ln -sf /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 linkshim/libxkbcommon-x11.so
+export RUSTFLAGS="-L native=$PWD/linkshim"
+cargo build
+```
+
+Changing `RUSTFLAGS` rebuilds every dependency. If disk is tight, run
+`cargo clean` first.
+
 ## Offscreen frame path and numbers
 
 `OnPaint` copies only the rows of CEF's dirty rects into a retained frame. The
@@ -181,12 +203,8 @@ events.
    `console.log`, caught in `OnConsoleMessage`.
 7. **Cursor handling per mode.** `OnCursorChange` returns "handled" only for
    windowless browsers, so overlay mode keeps Chromium's native X cursors.
-8. **Build workarounds.** `patches/xattr` fixes `xattr 0.2.3`, a gpui
-   dependency, against current `libc`, which removed `ENOATTR`. If your
-   machine has the runtime libraries but not the `-dev` packages, you can
-   point the linker at unversioned `.so` symlinks through a local, untracked
-   cargo config, e.g. `rustflags = ["-L", "native=/path/to/linkshim"]`.
-   `/linkshim/` is git-ignored.
+8. **Build workaround.** `patches/xattr` fixes `xattr 0.2.3`, a gpui
+   dependency, against current `libc`, which removed `ENOATTR`.
 
 ## Layout
 
