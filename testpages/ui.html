@@ -1,0 +1,20 @@
+<!doctype html><html><head><meta charset="utf-8"><title>gpui-cef UI probe</title>
+<style>
+body{font:22px sans-serif;margin:30px}
+.z{display:inline-block;width:150px;height:70px;margin:6px;border:2px solid #789;text-align:center;line-height:70px;font-size:16px}
+select,input{font-size:22px}
+</style></head><body>
+<h2>OSR UI probe</h2>
+<p>Fruit: <select id=s onchange="log('select='+this.value)">
+<option>apple</option><option>banana</option><option>cherry</option><option>durian</option><option>elderberry</option>
+</select>
+<input id=t placeholder="type / IME here" size=24></p>
+<div>
+<span class=z style="cursor:pointer">pointer</span><span class=z style="cursor:text">text</span><span class=z style="cursor:crosshair">crosshair</span><span class=z style="cursor:grab">grab</span><span class=z style="cursor:not-allowed">not-allowed</span><span class=z style="cursor:ns-resize">ns-resize</span>
+</div>
+<pre id=o style="font-size:16px;background:#f4f4f4;padding:8px;min-height:120px"></pre>
+<script>
+function log(m){o.textContent=(m+'\n'+o.textContent).split('\n').slice(0,8).join('\n')}
+for(const t of ['compositionstart','compositionupdate','compositionend']) t && document.addEventListener(t,e=>log(e.type+' data='+JSON.stringify(e.data)),true);
+t.addEventListener('input',e=>log('input value='+JSON.stringify(t.value)));
+</script></body></html>

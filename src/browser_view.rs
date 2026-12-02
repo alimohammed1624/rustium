@@ -6,11 +6,13 @@ use crate::keys;
 use crate::x11::X11;
 use cef::{ImplBrowser, ImplBrowserHost, ImplFrame, MouseButtonType, Rect, WindowInfo};
 use gpui::{
-    Context, FocusHandle, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Task,
-    Window, div, img, prelude::*, px, rgb,
+    Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, ImageSource,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Task, UTF16Selection, Window, canvas,
+    div, img, point, prelude::*, px, rgb, size,
 };
 use smallvec::smallvec;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -46,6 +48,9 @@ pub struct BrowserView {
     /// X11 connection + our GPUI window id, when GPUI runs on X11.
     x11: Option<(X11, u32)>,
     image: Option<Arc<RenderImage>>,
+    popup_image: Option<Arc<RenderImage>>,
+    /// Text of the IME composition in progress (offscreen mode).
+    ime_marked: Option<String>,
     seen_generation: u64,
     last_size: (i32, i32, u32),
     url_input: String,
@@ -100,6 +105,8 @@ impl BrowserView {
             mode,
             x11: None,
             image: None,
+            popup_image: None,
+            ime_marked: None,
             seen_generation: 0,
             last_size: (0, 0, 0),
             url_input: start_url.clone(),
@@ -196,20 +203,31 @@ impl BrowserView {
     }
 
     fn upload_frame(&mut self, window: &mut Window) {
-        let frame = {
-            let s = self.shared.borrow();
-            let Some(f) = s.frame.as_ref() else { return };
-            // GPUI's RenderImage stores BGRA, which is exactly what CEF paints.
-            image::RgbaImage::from_raw(f.width, f.height, f.bgra.clone())
+        let (view, popup, popup_visible) = {
+            let mut s = self.shared.borrow_mut();
+            let view = std::mem::take(&mut s.frame_dirty).then(|| to_render_image(&s.frame));
+            let popup = std::mem::take(&mut s.popup_dirty).then(|| to_render_image(&s.popup_frame));
+            (view.flatten(), popup.flatten(), s.popup_rect.is_some())
         };
-        let Some(buf) = frame else { return };
-        if self.image.is_none() {
-            log::info!("OSR frame {}x{} -> GPUI image", buf.width(), buf.height());
+        if let Some(new) = view {
+            if self.image.is_none() {
+                let size = new.size(0);
+                log::info!("OSR frame {:?} -> GPUI image", size);
+            }
+            if let Some(old) = self.image.replace(new) {
+                // Each RenderImage is its own atlas entry; free the previous one.
+                let _ = window.drop_image(old);
+            }
         }
-        let new = Arc::new(RenderImage::new(smallvec![image::Frame::new(buf)]));
-        if let Some(old) = self.image.replace(new) {
-            // Each RenderImage is its own atlas entry; free the previous one.
-            let _ = window.drop_image(old);
+        if let Some(new) = popup {
+            if let Some(old) = self.popup_image.replace(new) {
+                let _ = window.drop_image(old);
+            }
+        }
+        if !popup_visible {
+            if let Some(old) = self.popup_image.take() {
+                let _ = window.drop_image(old);
+            }
         }
     }
 
@@ -328,7 +346,11 @@ impl BrowserView {
             x11.set_mapped(host, false);
         }
         self.shared.borrow_mut().frame = None;
-        if let Some(old) = self.image.take() {
+        self.ime_marked = None;
+        for old in [self.image.take(), self.popup_image.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = window.drop_image(old);
         }
     }
@@ -510,6 +532,158 @@ impl BrowserView {
     }
 }
 
+/// Copy a CEF BGRA frame into a GPUI image (GPUI stores BGRA too).
+fn to_render_image(frame: &Option<cef_app::PaintedFrame>) -> Option<Arc<RenderImage>> {
+    let f = frame.as_ref()?;
+    let buf = image::RgbaImage::from_raw(f.width, f.height, f.bgra.clone())?;
+    Some(Arc::new(RenderImage::new(smallvec![image::Frame::new(
+        buf
+    )])))
+}
+
+fn cef_range(r: Range<u32>) -> cef::Range {
+    cef::Range {
+        from: r.start,
+        to: r.end,
+    }
+}
+
+/// CEF's "no range" (`CefRange::InvalidRange()`).
+const INVALID_RANGE: cef::Range = cef::Range {
+    from: u32::MAX,
+    to: u32::MAX,
+};
+
+/// IME: GPUI's platform input handler (XIM on X11, text-input-v3 on
+/// Wayland) drives CEF's composition API. Plain typing keeps going through
+/// key events; only preedit/commit text arrives here.
+impl EntityInputHandler for BrowserView {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        // The page's text isn't mirrored on the GPUI side.
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .ime_marked
+            .as_ref()
+            .map_or(0, |m| m.encode_utf16().count());
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.ime_marked
+            .as_ref()
+            .map(|m| 0..m.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if self.ime_marked.take().is_some() {
+            if let Some(host) = self.host() {
+                host.ime_finish_composing_text(0);
+            }
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host() else { return };
+        let had_composition = self.ime_marked.take().is_some();
+        log::info!("IME commit {text:?} (composing: {had_composition})");
+        if text.is_empty() {
+            if had_composition {
+                host.ime_cancel_composition();
+            }
+            return;
+        }
+        host.ime_commit_text(Some(&text.into()), Some(&INVALID_RANGE), 0);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host() else { return };
+        log::info!("IME preedit {new_text:?}");
+        if new_text.is_empty() {
+            if self.ime_marked.take().is_some() {
+                host.ime_cancel_composition();
+            }
+            return;
+        }
+        let len = new_text.encode_utf16().count() as u32;
+        let underline = cef::CompositionUnderline {
+            size: std::mem::size_of::<cef::CompositionUnderline>(),
+            range: cef_range(0..len),
+            color: 0xFF00_0000,
+            background_color: 0,
+            thick: 0,
+            ..Default::default()
+        };
+        host.ime_set_composition(
+            Some(&new_text.into()),
+            Some(&[underline]),
+            Some(&INVALID_RANGE),
+            Some(&cef_range(len..len)),
+        );
+        self.ime_marked = Some(new_text.to_string());
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Place the IME candidate window at the composition (view DIPs).
+        let r = self.shared.borrow().ime_caret.clone();
+        let (x, y, w, h) = r.map_or((0, 0, 1, 20), |r| {
+            (r.x, r.y, r.width.max(1), r.height.max(1))
+        });
+        Some(Bounds::new(
+            element_bounds.origin + point(px(x as f32), px(y as f32)),
+            size(px(w as f32), px(h as f32)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 fn cef_button(b: MouseButton) -> Option<MouseButtonType> {
     match b {
         MouseButton::Left => Some(MouseButtonType::LEFT),
@@ -557,6 +731,23 @@ impl Render for BrowserView {
         };
         let mode = self.mode;
         let overlay_ok = self.overlay_supported();
+        let (cursor, popup_rect) = {
+            let s = self.shared.borrow();
+            (s.cursor, s.popup_rect.clone())
+        };
+        let entity = cx.entity();
+        let focus = self.content_focus.clone();
+        let popup = match (&self.popup_image, popup_rect) {
+            (Some(image), Some(r)) => Some(
+                img(ImageSource::Render(image.clone()))
+                    .absolute()
+                    .left(px(r.x as f32))
+                    .top(px(r.y as f32))
+                    .w(px(r.width as f32))
+                    .h(px(r.height as f32)),
+            ),
+            _ => None,
+        };
 
         let toolbar = div()
             .h(px(TOOLBAR_H))
@@ -672,7 +863,25 @@ impl Render for BrowserView {
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_scroll_wheel(cx.listener(Self::on_scroll))
                     .on_key_down(cx.listener(Self::on_content_key))
-                    .child(img(ImageSource::Render(image.clone())).size_full()),
+                    .cursor(cursor)
+                    .relative()
+                    .child(img(ImageSource::Render(image.clone())).size_full())
+                    .children(popup)
+                    // Register GPUI's platform input handler (IME) for the page.
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                window.handle_input(
+                                    &focus,
+                                    ElementInputHandler::new(bounds, entity),
+                                    cx,
+                                )
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
                 (Mode::Offscreen, None) => d
                     .flex()
                     .items_center()

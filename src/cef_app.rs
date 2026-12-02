@@ -35,6 +35,17 @@ pub struct Shared {
     pub loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// `<select>` popup widget: its rect in view DIPs (from OnPopupSize) and
+    /// its last PET_POPUP paint. `None` while the popup is hidden.
+    pub popup_rect: Option<Rect>,
+    pub popup_frame: Option<PaintedFrame>,
+    /// Set by OnPaint, cleared when the view has uploaded the new pixels.
+    pub frame_dirty: bool,
+    pub popup_dirty: bool,
+    /// Mouse cursor requested by the page (offscreen mode).
+    pub cursor: gpui::CursorStyle,
+    /// Bounds of the IME composition's first character, in view DIPs.
+    pub ime_caret: Option<Rect>,
     /// Bumped on any change the toolbar should re-render for.
     pub generation: u64,
 }
@@ -107,6 +118,34 @@ wrap_render_handler! {
             rect.height = h.max(1);
         }
 
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: ::std::os::raw::c_int) {
+            if let Ok(mut shared) = self.shared.try_borrow_mut() {
+                if show == 0 {
+                    shared.popup_rect = None;
+                    shared.popup_frame = None;
+                }
+                shared.generation += 1;
+            }
+        }
+
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            if let (Some(rect), Ok(mut shared)) = (rect, self.shared.try_borrow_mut()) {
+                shared.popup_rect = Some(rect.clone());
+                shared.generation += 1;
+            }
+        }
+
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            if let Ok(mut shared) = self.shared.try_borrow_mut() {
+                shared.ime_caret = character_bounds.and_then(|b| b.first()).cloned();
+            }
+        }
+
         fn screen_info(
             &self,
             _browser: Option<&mut Browser>,
@@ -127,9 +166,7 @@ wrap_render_handler! {
             width: ::std::os::raw::c_int,
             height: ::std::os::raw::c_int,
         ) {
-            // Popup widgets (<select> dropdowns) arrive as PET_POPUP; this
-            // prototype only composites the main view.
-            if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
+            if buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
             let len = width as usize * height as usize * 4;
@@ -137,7 +174,17 @@ wrap_render_handler! {
             // for the duration of this call.
             let bytes = unsafe { std::slice::from_raw_parts(buffer, len) };
             let Ok(mut shared) = self.shared.try_borrow_mut() else { return };
-            match &mut shared.frame {
+            let shared = &mut *shared;
+            // <select> dropdowns arrive as a separate PET_POPUP buffer that
+            // the view draws on top of the page at `popup_rect`.
+            let slot = if type_ == PaintElementType::POPUP {
+                shared.popup_dirty = true;
+                &mut shared.popup_frame
+            } else {
+                shared.frame_dirty = true;
+                &mut shared.frame
+            };
+            match slot {
                 Some(f) if f.width == width as u32 && f.height == height as u32 => {
                     f.bgra.copy_from_slice(bytes);
                 }
@@ -160,6 +207,28 @@ wrap_display_handler! {
     }
 
     impl DisplayHandler {
+        fn on_cursor_change(
+            &self,
+            browser: Option<&mut Browser>,
+            _cursor: ::std::os::raw::c_ulong,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> ::std::os::raw::c_int {
+            // Windowed (overlay) browsers set the cursor on their own X window.
+            let windowless = browser
+                .and_then(|b| b.host())
+                .map(|h| h.is_window_rendering_disabled() != 0)
+                .unwrap_or(false);
+            if !windowless {
+                return 0;
+            }
+            if let Ok(mut shared) = self.shared.try_borrow_mut() {
+                shared.cursor = cursor_style(type_);
+                shared.generation += 1;
+            }
+            1
+        }
+
         fn on_address_change(
             &self,
             _browser: Option<&mut Browser>,
@@ -275,5 +344,38 @@ pub fn pump() {
         if unsafe { g_main_context_iteration(std::ptr::null_mut(), 0) } == 0 {
             break;
         }
+    }
+}
+
+/// Map a CEF cursor type to the closest GPUI cursor style.
+fn cursor_style(t: CursorType) -> gpui::CursorStyle {
+    use gpui::CursorStyle as C;
+    match t {
+        CursorType::HAND => C::PointingHand,
+        CursorType::IBEAM => C::IBeam,
+        CursorType::VERTICALTEXT => C::IBeamCursorForVerticalLayout,
+        CursorType::CROSS | CursorType::CELL => C::Crosshair,
+        CursorType::EASTRESIZE => C::ResizeRight,
+        CursorType::WESTRESIZE => C::ResizeLeft,
+        CursorType::NORTHRESIZE => C::ResizeUp,
+        CursorType::SOUTHRESIZE => C::ResizeDown,
+        CursorType::EASTWESTRESIZE => C::ResizeLeftRight,
+        CursorType::NORTHSOUTHRESIZE => C::ResizeUpDown,
+        CursorType::NORTHEASTSOUTHWESTRESIZE
+        | CursorType::NORTHEASTRESIZE
+        | CursorType::SOUTHWESTRESIZE => C::ResizeUpRightDownLeft,
+        CursorType::NORTHWESTSOUTHEASTRESIZE
+        | CursorType::NORTHWESTRESIZE
+        | CursorType::SOUTHEASTRESIZE => C::ResizeUpLeftDownRight,
+        CursorType::COLUMNRESIZE => C::ResizeColumn,
+        CursorType::ROWRESIZE => C::ResizeRow,
+        CursorType::GRAB | CursorType::MOVE => C::OpenHand,
+        CursorType::GRABBING => C::ClosedHand,
+        CursorType::NOTALLOWED | CursorType::NODROP => C::OperationNotAllowed,
+        CursorType::CONTEXTMENU => C::ContextualMenu,
+        CursorType::ALIAS => C::DragLink,
+        CursorType::COPY => C::DragCopy,
+        CursorType::NONE => C::None,
+        _ => C::Arrow,
     }
 }
