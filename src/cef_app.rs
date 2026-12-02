@@ -1,0 +1,279 @@
+//! CEF side: process-level app, the per-browser client and its handlers.
+//!
+//! Every CEF callback here runs on the GPUI main thread, inside
+//! `cef::do_message_loop_work()` (external message pump). The callbacks only
+//! write into `Shared`; the GPUI view polls it after each pump tick. That keeps
+//! CEF callbacks from ever re-entering GPUI.
+
+use cef::{rc::Rc, *};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set once CEF's browser context is ready and browsers can be created.
+pub static CONTEXT_READY: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Every live browser, so `main` can close them all before `cef::shutdown`.
+    pub static LIVE_BROWSERS: RefCell<Vec<Browser>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The last full-view BGRA frame CEF painted (offscreen mode only).
+pub struct PaintedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// State written by CEF callbacks and read by the GPUI view.
+#[derive(Default)]
+pub struct Shared {
+    /// Browser view size in logical (DIP) pixels, reported to CEF in `view_rect`.
+    pub view_size: (i32, i32),
+    pub scale: f32,
+    pub frame: Option<PaintedFrame>,
+    pub url: String,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    /// Bumped on any change the toolbar should re-render for.
+    pub generation: u64,
+}
+
+pub type SharedRef = std::rc::Rc<RefCell<Shared>>;
+
+// ---------------------------------------------------------------- process app
+
+wrap_app! {
+    pub struct GpuiCefApp;
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefStringUtf16>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let Some(command_line) = command_line else { return };
+            // Windowed (overlay) browsers on Linux need an X11 parent window,
+            // so Chromium must use its X11 backend even inside a Wayland session.
+            command_line.append_switch_with_value(
+                Some(&"ozone-platform".into()),
+                Some(&"x11".into()),
+            );
+            command_line.append_switch(Some(&"no-startup-window".into()));
+            command_line.append_switch(Some(&"noerrdialogs".into()));
+            command_line.append_switch(Some(&"hide-crash-restore-bubble".into()));
+            command_line.append_switch(Some(&"password-store=basic".into()));
+            command_line.append_switch(Some(&"use-mock-keychain".into()));
+            if std::env::var_os("GPUI_CEF_DISABLE_GPU").is_some() {
+                command_line.append_switch(Some(&"disable-gpu".into()));
+                command_line.append_switch(Some(&"disable-gpu-compositing".into()));
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(GpuiBrowserProcessHandler::new())
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct GpuiBrowserProcessHandler;
+
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            CONTEXT_READY.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+pub fn new_app() -> cef::App {
+    GpuiCefApp::new()
+}
+
+// ---------------------------------------------------------------- client
+
+wrap_render_handler! {
+    struct OsrRenderHandler {
+        shared: SharedRef,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            let Some(rect) = rect else { return };
+            let (w, h) = self.shared.try_borrow().map(|s| s.view_size).unwrap_or((0, 0));
+            rect.x = 0;
+            rect.y = 0;
+            rect.width = w.max(1);
+            rect.height = h.max(1);
+        }
+
+        fn screen_info(
+            &self,
+            _browser: Option<&mut Browser>,
+            screen_info: Option<&mut ScreenInfo>,
+        ) -> ::std::os::raw::c_int {
+            let Some(screen_info) = screen_info else { return 0 };
+            let scale = self.shared.try_borrow().map(|s| s.scale).unwrap_or(1.0);
+            screen_info.device_scale_factor = if scale > 0.0 { scale } else { 1.0 };
+            1
+        }
+
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: ::std::os::raw::c_int,
+            height: ::std::os::raw::c_int,
+        ) {
+            // Popup widgets (<select> dropdowns) arrive as PET_POPUP; this
+            // prototype only composites the main view.
+            if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
+                return;
+            }
+            let len = width as usize * height as usize * 4;
+            // SAFETY: CEF guarantees `buffer` holds width*height BGRA pixels
+            // for the duration of this call.
+            let bytes = unsafe { std::slice::from_raw_parts(buffer, len) };
+            let Ok(mut shared) = self.shared.try_borrow_mut() else { return };
+            match &mut shared.frame {
+                Some(f) if f.width == width as u32 && f.height == height as u32 => {
+                    f.bgra.copy_from_slice(bytes);
+                }
+                slot => {
+                    *slot = Some(PaintedFrame {
+                        width: width as u32,
+                        height: height as u32,
+                        bgra: bytes.to_vec(),
+                    });
+                }
+            }
+            shared.generation += 1;
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct GpuiDisplayHandler {
+        shared: SharedRef,
+    }
+
+    impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            let is_main = frame.map(|f| f.is_main() != 0).unwrap_or(true);
+            if !is_main {
+                return;
+            }
+            if let (Some(url), Ok(mut shared)) = (url, self.shared.try_borrow_mut()) {
+                shared.url = url.to_string();
+                shared.generation += 1;
+            }
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct GpuiLoadHandler {
+        shared: SharedRef,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            can_go_back: ::std::os::raw::c_int,
+            can_go_forward: ::std::os::raw::c_int,
+        ) {
+            if let Ok(mut shared) = self.shared.try_borrow_mut() {
+                shared.loading = is_loading != 0;
+                shared.can_go_back = can_go_back != 0;
+                shared.can_go_forward = can_go_forward != 0;
+                shared.generation += 1;
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct GpuiLifeSpanHandler;
+
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                log::info!("CEF browser {} created", browser.identifier());
+                LIVE_BROWSERS.with_borrow_mut(|v| v.push(browser.clone()));
+            }
+        }
+
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            let Some(browser) = browser else { return };
+            let id = browser.identifier();
+            log::info!("CEF browser {id} closed");
+            LIVE_BROWSERS.with_borrow_mut(|v| v.retain(|b| b.identifier() != id));
+        }
+    }
+}
+
+wrap_client! {
+    struct GpuiClient {
+        render: RenderHandler,
+        display: DisplayHandler,
+        load: LoadHandler,
+        life_span: LifeSpanHandler,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> {
+            Some(self.render.clone())
+        }
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(self.display.clone())
+        }
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load.clone())
+        }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life_span.clone())
+        }
+    }
+}
+
+/// One client is shared by both modes. In overlay mode CEF simply never calls
+/// the render handler.
+pub fn new_client(shared: SharedRef) -> Client {
+    GpuiClient::new(
+        OsrRenderHandler::new(shared.clone()),
+        GpuiDisplayHandler::new(shared.clone()),
+        GpuiLoadHandler::new(shared),
+        GpuiLifeSpanHandler::new(),
+    )
+}
+
+#[link(name = "glib-2.0")]
+unsafe extern "C" {
+    fn g_main_context_iteration(context: *mut std::ffi::c_void, may_block: i32) -> i32;
+}
+
+/// One non-blocking turn of CEF's message loop.
+///
+/// `do_message_loop_work` alone is not enough on Linux: Chromium's UI thread
+/// watches its X11 connection through a GSource on glib's *default* main
+/// context, which CEF's external pump never iterates. Without this, windowed
+/// (overlay) browsers render but never receive mouse/keyboard input.
+/// cefclient's Linux external pump runs a glib loop for the same reason.
+pub fn pump() {
+    cef::do_message_loop_work();
+    for _ in 0..64 {
+        // SAFETY: NULL means the default context; may_block = FALSE.
+        if unsafe { g_main_context_iteration(std::ptr::null_mut(), 0) } == 0 {
+            break;
+        }
+    }
+}

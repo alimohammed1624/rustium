@@ -1,0 +1,11 @@
+# Build output
+/target/
+**/*.rs.bk
+
+# CEF binary distribution / downloads / runtime cache
+/.cef/
+*.tar.bz2
+cef-cache/
+
+# Machine-local link shims (see README)
+/linkshim/

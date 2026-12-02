@@ -1,0 +1,27 @@
+[package]
+name = "gpui-cef"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = "=0.2.2"
+cef = { version = "=158.0.0", default-features = false }
+x11rb = { version = "0.13", default-features = false }
+anyhow = "1"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+smallvec = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.dev]
+debug = 0
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# xattr 0.2.3 (pulled in by gpui 0.2.2 -> zed-async-tar) uses libc::ENOATTR,
+# which newer libc removed. Local copy maps it to ENODATA (same value on Linux).
+[patch.crates-io]
+xattr = { path = "patches/xattr" }

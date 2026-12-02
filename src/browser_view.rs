@@ -1,0 +1,751 @@
+//! The GPUI window: toolbar (back/forward/reload, URL bar, mode toggle,
+//! popover demo) above a browser area rendered in one of two modes.
+
+use crate::cef_app::{self, CONTEXT_READY, SharedRef};
+use crate::keys;
+use crate::x11::X11;
+use cef::{ImplBrowser, ImplBrowserHost, ImplFrame, MouseButtonType, Rect, WindowInfo};
+use gpui::{
+    Context, FocusHandle, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Task,
+    Window, div, img, prelude::*, px, rgb,
+};
+use smallvec::smallvec;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+pub const TOOLBAR_H: f32 = 44.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// CEF windowless rendering; frames are drawn by GPUI as an image.
+    Offscreen,
+    /// CEF owns a native X11 child window placed over the GPUI window.
+    Overlay,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Offscreen => "Offscreen (OSR)",
+            Mode::Overlay => "Native overlay",
+        }
+    }
+}
+
+pub struct BrowserView {
+    shared: SharedRef,
+    client: cef::Client,
+    browser: Option<cef::Browser>,
+    /// X11 window id of the CEF child window (overlay mode).
+    overlay_xid: Option<u32>,
+    /// Our 24-bit X11 window that hosts the CEF child (see x11.rs).
+    overlay_host: Option<u32>,
+    mode: Mode,
+    /// X11 connection + our GPUI window id, when GPUI runs on X11.
+    x11: Option<(X11, u32)>,
+    image: Option<Arc<RenderImage>>,
+    seen_generation: u64,
+    last_size: (i32, i32, u32),
+    url_input: String,
+    url_select_all: bool,
+    url_focus: FocusHandle,
+    content_focus: FocusHandle,
+    show_popover: bool,
+    start_url: String,
+    status: SharedString,
+    _pump: Task<()>,
+}
+
+impl BrowserView {
+    pub fn new(start_url: String, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shared: SharedRef = Default::default();
+        let client = cef_app::new_client(shared.clone());
+
+        // Pump CEF's message loop from GPUI's main thread (~120 Hz), then let
+        // the view pick up whatever the CEF callbacks wrote into `shared`.
+        let pump = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                cef_app::pump();
+                if this
+                    .update_in(cx, |view, window, cx| view.tick(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // Close CEF browsers while our X11 windows still exist. If GPUI
+        // destroys the window first, CEF's child window vanishes under it,
+        // its GPU process loses the surface, and shutdown trips a CHECK.
+        window.on_window_should_close(cx, |_, _| {
+            close_all_browsers();
+            true
+        });
+
+        let content_focus = cx.focus_handle();
+        window.focus(&content_focus);
+
+        Self {
+            shared,
+            client,
+            browser: None,
+            overlay_xid: None,
+            overlay_host: None,
+            mode,
+            x11: None,
+            image: None,
+            seen_generation: 0,
+            last_size: (0, 0, 0),
+            url_input: start_url.clone(),
+            url_select_all: false,
+            url_focus: cx.focus_handle(),
+            content_focus,
+            show_popover: false,
+            start_url,
+            status: "starting CEF…".into(),
+            _pump: pump,
+        }
+    }
+
+    fn running_on_x11() -> bool {
+        std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some()
+    }
+
+    fn overlay_supported(&self) -> bool {
+        Self::running_on_x11()
+    }
+
+    /// Lazily resolve our X11 window id (the window must be mapped first).
+    fn ensure_x11(&mut self) -> Option<u32> {
+        if let Some((_, xid)) = &self.x11 {
+            return Some(*xid);
+        }
+        if !Self::running_on_x11() {
+            return None;
+        }
+        let x11 = X11::connect()
+            .map_err(|e| log::warn!("x11 connect: {e:#}"))
+            .ok()?;
+        let xid = x11
+            .find_window(std::process::id(), crate::WINDOW_TITLE)
+            .map_err(|e| log::debug!("find GPUI X11 window: {e:#}"))
+            .ok()?;
+        log::info!("GPUI X11 window id: {xid:#x}");
+        self.x11 = Some((x11, xid));
+        Some(xid)
+    }
+
+    /// Content area in logical pixels and the window scale factor.
+    fn content_size(window: &Window) -> (i32, i32, f32) {
+        let vp = window.viewport_size();
+        let w = f32::from(vp.width).max(1.0);
+        let h = (f32::from(vp.height) - TOOLBAR_H).max(1.0);
+        (w as i32, h as i32, window.scale_factor())
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Create the browser once CEF is ready and our window exists.
+        if self.browser.is_none() && CONTEXT_READY.load(Ordering::SeqCst) {
+            let url = if self.shared.borrow().url.is_empty() {
+                self.start_url.clone()
+            } else {
+                self.shared.borrow().url.clone()
+            };
+            self.create_browser(&url, window);
+            cx.notify();
+        }
+
+        // 2. Resize.
+        let (w, h, scale) = Self::content_size(window);
+        let key = (w, h, (scale * 100.0) as u32);
+        if key != self.last_size {
+            self.last_size = key;
+            {
+                let mut s = self.shared.borrow_mut();
+                s.view_size = (w, h);
+                s.scale = scale;
+            }
+            if let Some(host) = self.browser.as_ref().and_then(|b| b.host()) {
+                host.notify_screen_info_changed();
+                host.was_resized();
+            }
+            self.place_overlay(window);
+        }
+
+        // 3. Pick up CEF state changes (new frame, URL, nav state).
+        let generation = self.shared.borrow().generation;
+        if generation != self.seen_generation {
+            self.seen_generation = generation;
+            if self.mode == Mode::Offscreen {
+                self.upload_frame(window);
+            }
+            if !self.url_focus.is_focused(window) {
+                let url = self.shared.borrow().url.clone();
+                if !url.is_empty() {
+                    self.url_input = url;
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn upload_frame(&mut self, window: &mut Window) {
+        let frame = {
+            let s = self.shared.borrow();
+            let Some(f) = s.frame.as_ref() else { return };
+            // GPUI's RenderImage stores BGRA, which is exactly what CEF paints.
+            image::RgbaImage::from_raw(f.width, f.height, f.bgra.clone())
+        };
+        let Some(buf) = frame else { return };
+        if self.image.is_none() {
+            log::info!("OSR frame {}x{} -> GPUI image", buf.width(), buf.height());
+        }
+        let new = Arc::new(RenderImage::new(smallvec![image::Frame::new(buf)]));
+        if let Some(old) = self.image.replace(new) {
+            // Each RenderImage is its own atlas entry; free the previous one.
+            let _ = window.drop_image(old);
+        }
+    }
+
+    fn create_browser(&mut self, url: &str, window: &mut Window) {
+        let (w, h, scale) = Self::content_size(window);
+        {
+            let mut s = self.shared.borrow_mut();
+            s.view_size = (w, h);
+            s.scale = scale;
+            s.frame = None;
+        }
+        self.last_size = (w, h, (scale * 100.0) as u32);
+        let parent = self.ensure_x11().unwrap_or(0);
+
+        let window_info = match self.mode {
+            Mode::Offscreen => WindowInfo {
+                windowless_rendering_enabled: 1,
+                // Used only as the parent for native dialogs/context menus.
+                parent_window: parent as _,
+                runtime_style: cef::RuntimeStyle::ALLOY,
+                ..Default::default()
+            },
+            Mode::Overlay => {
+                let host = match (&self.x11, self.overlay_host) {
+                    (Some(_), Some(host)) => Some(host),
+                    (Some((x11, gpui_xid)), None) => x11
+                        .create_host(*gpui_xid)
+                        .map_err(|e| log::warn!("{e:#}"))
+                        .ok(),
+                    _ => None,
+                };
+                let Some(host) = host else {
+                    self.status = "overlay mode needs GPUI on X11".into();
+                    self.mode = Mode::Offscreen;
+                    return self.create_browser(url, window);
+                };
+                self.overlay_host = Some(host);
+                self.place_overlay(window);
+                if let Some((x11, _)) = &self.x11 {
+                    x11.set_mapped(host, true);
+                }
+                let px = |v: f32| (v * scale).round() as i32;
+                WindowInfo {
+                    runtime_style: cef::RuntimeStyle::ALLOY,
+                    ..Default::default()
+                }
+                .set_as_child(
+                    host as _,
+                    &Rect {
+                        x: 0,
+                        y: 0,
+                        width: px(w as f32),
+                        height: px(h as f32),
+                    },
+                )
+            }
+        };
+        let settings = cef::BrowserSettings {
+            windowless_frame_rate: 60,
+            background_color: 0xFFFF_FFFF,
+            ..Default::default()
+        };
+        let mut client = self.client.clone();
+        self.browser = cef::browser_host_create_browser_sync(
+            Some(&window_info),
+            Some(&mut client),
+            Some(&url.into()),
+            Some(&settings),
+            None,
+            None,
+        );
+        self.overlay_xid = None;
+        if self.mode == Mode::Overlay {
+            self.overlay_xid = self
+                .browser
+                .as_ref()
+                .and_then(|b| b.host())
+                .map(|h| h.window_handle() as u32)
+                .filter(|&x| x != 0);
+            log::info!(
+                "overlay child window: {:?}",
+                self.overlay_xid.map(|x| format!("{x:#x}"))
+            );
+            self.place_overlay(window);
+        }
+        if let Some(host) = self.browser.as_ref().and_then(|b| b.host()) {
+            host.set_focus(1);
+        }
+        self.status = match (&self.browser, self.mode) {
+            (None, _) => "browser creation failed".into(),
+            (Some(_), Mode::Offscreen) => "CEF renders offscreen; GPUI draws each frame".into(),
+            (Some(_), Mode::Overlay) => "CEF owns a native X11 child window on top of GPUI".into(),
+        };
+    }
+
+    /// Position the host window over the content area and fill it with CEF.
+    fn place_overlay(&self, window: &Window) {
+        let (Some((x11, _)), Some(host)) = (&self.x11, self.overlay_host) else {
+            return;
+        };
+        let (w, h, scale) = Self::content_size(window);
+        let px = |v: f32| (v * scale).round();
+        let (pw, ph) = (px(w as f32) as u32, px(h as f32) as u32);
+        x11.place(host, 0, px(TOOLBAR_H) as i32, pw, ph);
+        if let Some(child) = self.overlay_xid {
+            x11.place(child, 0, 0, pw, ph);
+        }
+    }
+
+    fn close_browser(&mut self, window: &mut Window) {
+        if let Some(host) = self.browser.take().and_then(|b| b.host()) {
+            host.close_browser(1);
+        }
+        self.overlay_xid = None;
+        if let (Some((x11, _)), Some(host)) = (&self.x11, self.overlay_host) {
+            x11.set_mapped(host, false);
+        }
+        self.shared.borrow_mut().frame = None;
+        if let Some(old) = self.image.take() {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.overlay_supported() {
+            self.status = "overlay needs X11: relaunch without --wayland".into();
+            cx.notify();
+            return;
+        }
+        let url = self.shared.borrow().url.clone();
+        let url = if url.is_empty() {
+            self.start_url.clone()
+        } else {
+            url
+        };
+        self.close_browser(window);
+        self.mode = match self.mode {
+            Mode::Offscreen => Mode::Overlay,
+            Mode::Overlay => Mode::Offscreen,
+        };
+        self.create_browser(&url, window);
+        window.focus(&self.content_focus);
+        cx.notify();
+    }
+
+    fn host(&self) -> Option<cef::BrowserHost> {
+        self.browser.as_ref().and_then(|b| b.host())
+    }
+
+    fn navigate(&mut self, raw: &str) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return;
+        }
+        let url = if raw.contains("://") || raw.starts_with("about:") {
+            raw.to_string()
+        } else if raw.contains('.') && !raw.contains(' ') {
+            format!("https://{raw}")
+        } else {
+            format!("https://duckduckgo.com/?q={}", raw.replace(' ', "+"))
+        };
+        if let Some(frame) = self.browser.as_ref().and_then(|b| b.main_frame()) {
+            frame.load_url(Some(&url.as_str().into()));
+        }
+        self.url_input = url;
+    }
+
+    /// Called when GPUI chrome is clicked: take keyboard focus away from CEF.
+    fn focus_chrome(&self) {
+        if let Some(host) = self.host() {
+            host.set_focus(0);
+        }
+        if self.mode == Mode::Overlay {
+            if let Some((x11, xid)) = &self.x11 {
+                x11.focus(*xid);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ input (OSR)
+
+    fn content_point(p: Point<Pixels>) -> (f32, f32) {
+        (f32::from(p.x), f32::from(p.y) - TOOLBAR_H)
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.content_focus);
+        let Some(host) = self.host() else { return };
+        host.set_focus(1);
+        let (x, y) = Self::content_point(ev.position);
+        let flags = keys::modifiers(&ev.modifiers) | keys::button_flag(Some(ev.button));
+        if let Some(button) = cef_button(ev.button) {
+            host.send_mouse_click_event(
+                Some(&keys::mouse_event(x, y, flags)),
+                button,
+                0,
+                ev.click_count as i32,
+            );
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        let Some(host) = self.host() else { return };
+        let (x, y) = Self::content_point(ev.position);
+        let flags = keys::modifiers(&ev.modifiers);
+        if let Some(button) = cef_button(ev.button) {
+            host.send_mouse_click_event(
+                Some(&keys::mouse_event(x, y, flags)),
+                button,
+                1,
+                ev.click_count as i32,
+            );
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host() else { return };
+        let (x, y) = Self::content_point(ev.position);
+        let flags = keys::modifiers(&ev.modifiers) | keys::button_flag(ev.pressed_button);
+        host.send_mouse_move_event(Some(&keys::mouse_event(x, y, flags)), 0);
+    }
+
+    fn on_scroll(&mut self, ev: &ScrollWheelEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        let Some(host) = self.host() else { return };
+        let (x, y) = Self::content_point(ev.position);
+        let (dx, dy) = match ev.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+            // Same 40px-per-notch factor cefclient uses on Linux.
+            ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),
+        };
+        host.send_mouse_wheel_event(
+            Some(&keys::mouse_event(x, y, keys::modifiers(&ev.modifiers))),
+            dx.round() as i32,
+            dy.round() as i32,
+        );
+    }
+
+    fn on_content_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = self.host() {
+            keys::send_keystroke(&host, &ev.keystroke);
+            cx.stop_propagation();
+        }
+    }
+
+    // ------------------------------------------------------------ URL bar
+
+    fn on_url_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        match ks.key.as_str() {
+            "enter" => {
+                let url = self.url_input.clone();
+                self.navigate(&url);
+                self.url_select_all = false;
+                window.focus(&self.content_focus);
+                if let Some(host) = self.host() {
+                    host.set_focus(1);
+                }
+            }
+            "escape" => {
+                self.url_input = self.shared.borrow().url.clone();
+                self.url_select_all = false;
+                window.focus(&self.content_focus);
+            }
+            "backspace" => {
+                if self.url_select_all {
+                    self.url_input.clear();
+                } else {
+                    self.url_input.pop();
+                }
+                self.url_select_all = false;
+            }
+            "a" if ks.modifiers.control => self.url_select_all = true,
+            _ => {
+                if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+                    return;
+                }
+                let text = match ks.key.as_str() {
+                    "space" => Some(" ".to_string()),
+                    _ => ks.key_char.clone(),
+                };
+                if let Some(text) = text {
+                    if self.url_select_all {
+                        self.url_input.clear();
+                        self.url_select_all = false;
+                    }
+                    self.url_input.push_str(&text);
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+fn cef_button(b: MouseButton) -> Option<MouseButtonType> {
+    match b {
+        MouseButton::Left => Some(MouseButtonType::LEFT),
+        MouseButton::Middle => Some(MouseButtonType::MIDDLE),
+        MouseButton::Right => Some(MouseButtonType::RIGHT),
+        _ => None,
+    }
+}
+
+fn button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_3()
+        .h(px(30.))
+        .flex()
+        .items_center()
+        .rounded_md()
+        .bg(rgb(if enabled { 0x2d3340 } else { 0x23262d }))
+        .text_color(rgb(if enabled { 0xe6e9ef } else { 0x6b7280 }))
+        .when(enabled, |d| {
+            d.hover(|s| s.bg(rgb(0x3b4252))).cursor_pointer()
+        })
+        .child(label.into())
+}
+
+impl Render for BrowserView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (can_back, can_fwd, loading) = {
+            let s = self.shared.borrow();
+            (s.can_go_back, s.can_go_forward, s.loading)
+        };
+        let url_focused = self.url_focus.is_focused(window);
+        let url_text: SharedString = if url_focused {
+            if self.url_select_all {
+                format!("[{}]", self.url_input).into()
+            } else {
+                format!("{}▏", self.url_input).into()
+            }
+        } else {
+            self.url_input.clone().into()
+        };
+        let mode = self.mode;
+        let overlay_ok = self.overlay_supported();
+
+        let toolbar = div()
+            .h(px(TOOLBAR_H))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(rgb(0x1b1e24))
+            .border_b_1()
+            .border_color(rgb(0x30343c))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.focus_chrome()),
+            )
+            .child(
+                button("back", "◀", can_back).on_click(cx.listener(|this, _, _, _| {
+                    if let Some(b) = &this.browser {
+                        b.go_back();
+                    }
+                })),
+            )
+            .child(
+                button("fwd", "▶", can_fwd).on_click(cx.listener(|this, _, _, _| {
+                    if let Some(b) = &this.browser {
+                        b.go_forward();
+                    }
+                })),
+            )
+            .child(
+                button("reload", if loading { "✕" } else { "⟳" }, true).on_click(cx.listener(
+                    |this, _, _, _| {
+                        if let Some(b) = &this.browser {
+                            if b.is_loading() != 0 {
+                                b.stop_load()
+                            } else {
+                                b.reload()
+                            }
+                        }
+                    },
+                )),
+            )
+            .child(
+                div()
+                    .id("url")
+                    .track_focus(&self.url_focus)
+                    .flex_1()
+                    .h(px(30.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .bg(rgb(0x0f1115))
+                    .border_1()
+                    .border_color(rgb(if url_focused { 0x5e81ac } else { 0x30343c }))
+                    .text_color(rgb(0xe6e9ef))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_chrome();
+                            window.focus(&this.url_focus);
+                            this.url_select_all = true;
+                            cx.notify();
+                        }),
+                    )
+                    .on_key_down(cx.listener(Self::on_url_key))
+                    .child(url_text),
+            )
+            .child(
+                button(
+                    "mode",
+                    if overlay_ok {
+                        format!("Mode: {} ⇄", mode.label())
+                    } else {
+                        "Mode: OSR (overlay needs X11)".to_string()
+                    },
+                    true,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_mode(window, cx))),
+            )
+            .child(
+                button(
+                    "popover",
+                    if self.show_popover {
+                        "Popover ✓"
+                    } else {
+                        "Popover"
+                    },
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_popover = !this.show_popover;
+                    cx.notify();
+                })),
+            );
+
+        let content = div()
+            .id("content")
+            .track_focus(&self.content_focus)
+            .flex_1()
+            .w_full()
+            .overflow_hidden()
+            .bg(rgb(0xffffff))
+            .map(|d| match (mode, &self.image) {
+                (Mode::Offscreen, Some(image)) => d
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                    .on_scroll_wheel(cx.listener(Self::on_scroll))
+                    .on_key_down(cx.listener(Self::on_content_key))
+                    .child(img(ImageSource::Render(image.clone())).size_full()),
+                (Mode::Offscreen, None) => d
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0x6b7280))
+                    .child("waiting for first CEF frame…"),
+                (Mode::Overlay, _) => d
+                    .bg(rgb(0x2b1d1d))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0xf0c0c0))
+                    .child("GPUI placeholder: the native CEF window should cover this"),
+            });
+
+        let status = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .px_2()
+            .py_0p5()
+            .bg(rgb(0x1b1e24))
+            .text_xs()
+            .text_color(rgb(0xa0a8b8))
+            .child(format!("{} · {}", mode.label(), self.status));
+
+        let popover = self.show_popover.then(|| {
+            div()
+                .absolute()
+                .top(px(TOOLBAR_H + 8.))
+                .right(px(12.))
+                .w(px(300.))
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(0x3b2f6b))
+                .border_1()
+                .border_color(rgb(0x8b7fd6))
+                .shadow_lg()
+                .text_color(rgb(0xffffff))
+                .child("GPUI popover drawn over the browser area.")
+                .child(div().text_sm().text_color(rgb(0xd8d0ff)).child(
+                    "OSR: visible on top of the page. Overlay: hidden under the native window.",
+                ))
+        });
+
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .font_family("DejaVu Sans")
+            .text_sm()
+            .bg(rgb(0x1b1e24))
+            .child(toolbar)
+            .child(content)
+            .child(status)
+            .children(popover)
+    }
+}
+
+/// Close every live browser and pump CEF until they are gone (max ~2 s).
+pub fn close_all_browsers() {
+    let browsers = cef_app::LIVE_BROWSERS.with_borrow(|v| v.clone());
+    for b in browsers {
+        if let Some(h) = b.host() {
+            h.close_browser(1);
+        }
+    }
+    for _ in 0..200 {
+        if cef_app::LIVE_BROWSERS.with_borrow(|v| v.is_empty()) {
+            break;
+        }
+        cef_app::pump();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

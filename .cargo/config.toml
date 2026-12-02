@@ -1,0 +1,5 @@
+[env]
+# Where cef-dll-sys downloads/looks for the CEF binary distribution (~1.6 GB).
+# Default: ./.cef inside the checkout (git-ignored). Set CEF_PATH in your
+# environment (e.g. ~/.local/share/cef) to share one copy across checkouts.
+CEF_PATH = { value = ".cef", relative = true, force = false }
