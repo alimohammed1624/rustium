@@ -1,0 +1,8 @@
+<!doctype html><html><body style="font:28px sans-serif;margin:40px">
+<h2>Input event probe</h2>
+<div id=o>no events yet</div>
+<input id=i placeholder="type here" style="font-size:28px;width:600px">
+<script>
+const c={};function f(e){c[e.type]=(c[e.type]||0)+1;o.textContent=JSON.stringify(c)}
+for(const t of ['mousemove','mousedown','mouseup','click','wheel','keydown']) addEventListener(t,f,true);
+</script></body></html>
