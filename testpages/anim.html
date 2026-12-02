@@ -1,0 +1,7 @@
+<!doctype html><html><head><meta charset="utf-8"><title>small animation</title>
+<style>body{font:18px/1.5 serif;margin:30px;max-width:1150px}
+#spin{position:fixed;top:20px;right:30px;width:40px;height:40px;background:#c33;animation:r 1s linear infinite}
+@keyframes r{to{transform:rotate(360deg)}}</style></head><body>
+<h2>Small animation on a static page</h2><div id=spin></div><div id=txt></div>
+<script>let h='';for(let i=0;i<60;i++)h+='<p>'+('Lorem ipsum dolor sit amet, consectetur adipiscing elit. ').repeat(8)+'</p>';txt.innerHTML=h;</script>
+</body></html>

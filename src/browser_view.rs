@@ -90,7 +90,8 @@ pub struct BrowserView {
     mode: Mode,
     /// X11 connection + our GPUI window id, when GPUI runs on X11.
     x11: Option<(X11, u32)>,
-    image: Option<Arc<RenderImage>>,
+    /// The offscreen page as a grid of GPUI images (see `Tiles`).
+    tiles: Tiles,
     popup_image: Option<Arc<RenderImage>>,
     /// Text of the IME composition in progress (offscreen mode).
     ime_marked: Option<String>,
@@ -145,7 +146,7 @@ impl BrowserView {
             overlay_host: None,
             mode,
             x11: None,
-            image: None,
+            tiles: Tiles::default(),
             popup_image: None,
             ime_marked: None,
             seen_generation: 0,
@@ -267,24 +268,26 @@ impl BrowserView {
         }
     }
 
+    /// Rebuild only the tiles touched by CEF's dirty rects since last time.
     fn upload_frame(&mut self, window: &mut Window) {
-        let (view, popup, popup_visible) = {
-            let mut s = self.tab.shared.borrow_mut();
-            let view = std::mem::take(&mut s.frame_dirty).then(|| to_render_image(&s.frame));
-            let popup = std::mem::take(&mut s.popup_dirty).then(|| to_render_image(&s.popup_frame));
-            (view.flatten(), popup.flatten(), s.popup_rect.is_some())
-        };
-        if let Some(new) = view {
-            if self.image.is_none() {
-                let size = new.size(0);
-                log::info!("OSR frame {:?} -> GPUI image", size);
-            }
-            if let Some(old) = self.image.replace(new) {
-                // Each RenderImage is its own atlas entry; free the previous one.
-                let _ = window.drop_image(old);
+        let started = Instant::now();
+        let mut s = self.tab.shared.borrow_mut();
+        let mut bytes = 0;
+        let mut built = 0;
+        if std::mem::take(&mut s.frame_dirty) {
+            let dirty = std::mem::take(&mut s.dirty);
+            if let Some(f) = s.frame.as_ref() {
+                (bytes, built) = self.tiles.update(f, &dirty, window);
             }
         }
-        if let Some(new) = popup {
+        let popup = std::mem::take(&mut s.popup_dirty).then(|| to_render_image(&s.popup_frame));
+        let popup_visible = s.popup_rect.is_some();
+        drop(s);
+        if built > 0 {
+            crate::perf::upload(started.elapsed(), bytes, built);
+        }
+        crate::perf::maybe_report();
+        if let Some(new) = popup.flatten() {
             if let Some(old) = self.popup_image.replace(new) {
                 let _ = window.drop_image(old);
             }
@@ -669,6 +672,131 @@ impl BrowserView {
     }
 }
 
+/// Tile edge in physical pixels.
+const TILE: u32 = 256;
+
+/// The offscreen frame as one full-size GPUI "base" image plus TILE x TILE
+/// patch images drawn on top of it. GPUI's public API has no partial texture
+/// update (each image is immutable), so a paint that changes a small region
+/// only rebuilds/re-uploads the patches it touches. When most of the frame
+/// changed (scrolling), the base is rebuilt in one copy and patches dropped.
+#[derive(Default)]
+struct Tiles {
+    width: u32,
+    height: u32,
+    cols: u32,
+    base: Option<Arc<RenderImage>>,
+    images: Vec<Option<Arc<RenderImage>>>,
+}
+
+impl Tiles {
+    fn is_empty(&self) -> bool {
+        self.base.is_none()
+    }
+
+    /// Returns (bytes copied, tiles rebuilt).
+    fn update(
+        &mut self,
+        f: &cef_app::PaintedFrame,
+        dirty: &[Rect],
+        window: &mut Window,
+    ) -> (usize, usize) {
+        let resized = (f.width, f.height) != (self.width, self.height);
+        if resized {
+            self.width = f.width;
+            self.height = f.height;
+            self.cols = f.width.div_ceil(TILE);
+        }
+        let rows = self.height.div_ceil(TILE);
+        let tile_rect = |tx: u32, ty: u32| {
+            let (x, y) = (tx * TILE, ty * TILE);
+            (x, y, TILE.min(f.width - x), TILE.min(f.height - y))
+        };
+        let hit: Vec<(u32, u32)> = (0..rows)
+            .flat_map(|ty| (0..self.cols).map(move |tx| (tx, ty)))
+            .filter(|&(tx, ty)| {
+                let (x, y, w, h) = tile_rect(tx, ty);
+                dirty.iter().any(|r| {
+                    (r.x as u32) < x + w
+                        && x < (r.x + r.width) as u32
+                        && (r.y as u32) < y + h
+                        && y < (r.y + r.height) as u32
+                })
+            })
+            .collect();
+
+        // Mostly dirty (or new size): one full-frame base image, no patches.
+        if resized || self.base.is_none() || hit.len() * 2 > (rows * self.cols) as usize {
+            for old in self.images.drain(..).flatten().chain(self.base.take()) {
+                let _ = window.drop_image(old);
+            }
+            self.images = vec![None; (self.cols * rows) as usize];
+            let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra.clone()) else {
+                return (0, 0);
+            };
+            self.base = Some(Arc::new(RenderImage::new(smallvec![image::Frame::new(
+                buf
+            )])));
+            return (f.bgra.len(), 1);
+        }
+
+        let (mut bytes, mut built) = (0, 0);
+        for (tx, ty) in hit {
+            {
+                let (x, y, w, h) = tile_rect(tx, ty);
+                let mut px = Vec::with_capacity((w * h * 4) as usize);
+                let stride = f.width as usize * 4;
+                for row in y..y + h {
+                    let at = row as usize * stride + x as usize * 4;
+                    px.extend_from_slice(&f.bgra[at..at + w as usize * 4]);
+                }
+                bytes += px.len();
+                built += 1;
+                let Some(buf) = image::RgbaImage::from_raw(w, h, px) else {
+                    continue;
+                };
+                let new = Arc::new(RenderImage::new(smallvec![image::Frame::new(buf)]));
+                let slot = &mut self.images[(ty * self.cols + tx) as usize];
+                if let Some(old) = slot.replace(new) {
+                    // Each RenderImage is its own atlas entry; free the old one.
+                    let _ = window.drop_image(old);
+                }
+            }
+        }
+        (bytes, built)
+    }
+
+    /// Absolutely positioned image elements, in logical pixels.
+    fn elements(&self, scale: f32) -> Vec<gpui::Img> {
+        let mut out = Vec::new();
+        if let Some(base) = &self.base {
+            out.push(
+                img(ImageSource::Render(base.clone()))
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(px(self.width as f32 / scale))
+                    .h(px(self.height as f32 / scale)),
+            );
+        }
+        for (i, image) in self.images.iter().enumerate() {
+            let Some(image) = image else { continue };
+            let (tx, ty) = (i as u32 % self.cols, i as u32 / self.cols);
+            let (x, y) = (tx * TILE, ty * TILE);
+            let (w, h) = (TILE.min(self.width - x), TILE.min(self.height - y));
+            out.push(
+                img(ImageSource::Render(image.clone()))
+                    .absolute()
+                    .left(px(x as f32 / scale))
+                    .top(px(y as f32 / scale))
+                    .w(px(w as f32 / scale))
+                    .h(px(h as f32 / scale)),
+            );
+        }
+        out
+    }
+}
+
 /// Copy a CEF BGRA frame into a GPUI image (GPUI stores BGRA too).
 fn to_render_image(frame: &Option<cef_app::PaintedFrame>) -> Option<Arc<RenderImage>> {
     let f = frame.as_ref()?;
@@ -989,8 +1117,8 @@ impl Render for BrowserView {
             .w_full()
             .overflow_hidden()
             .bg(rgb(0xffffff))
-            .map(|d| match (mode, &self.image) {
-                (Mode::Offscreen, Some(image)) => d
+            .map(|d| match (mode, !self.tiles.is_empty()) {
+                (Mode::Offscreen, true) => d
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
@@ -1002,7 +1130,7 @@ impl Render for BrowserView {
                     .on_key_down(cx.listener(Self::on_content_key))
                     .cursor(cursor)
                     .relative()
-                    .child(img(ImageSource::Render(image.clone())).size_full())
+                    .children(self.tiles.elements(window.scale_factor()))
                     .children(popup)
                     // Register GPUI's platform input handler (IME) for the page.
                     .child(
@@ -1019,7 +1147,7 @@ impl Render for BrowserView {
                         .absolute()
                         .size_full(),
                     ),
-                (Mode::Offscreen, None) => d
+                (Mode::Offscreen, false) => d
                     .flex()
                     .items_center()
                     .justify_center()

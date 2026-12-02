@@ -41,6 +41,8 @@ pub struct Shared {
     pub popup_frame: Option<PaintedFrame>,
     /// Set by OnPaint, cleared when the view has uploaded the new pixels.
     pub frame_dirty: bool,
+    /// Regions of `frame` (physical px) changed since the last upload.
+    pub dirty: Vec<Rect>,
     pub popup_dirty: bool,
     /// Mouse cursor requested by the page (offscreen mode).
     pub cursor: gpui::CursorStyle,
@@ -168,7 +170,7 @@ wrap_render_handler! {
             &self,
             _browser: Option<&mut Browser>,
             type_: PaintElementType,
-            _dirty_rects: Option<&[Rect]>,
+            dirty_rects: Option<&[Rect]>,
             buffer: *const u8,
             width: ::std::os::raw::c_int,
             height: ::std::os::raw::c_int,
@@ -176,6 +178,7 @@ wrap_render_handler! {
             if buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
+            let started = std::time::Instant::now();
             let len = width as usize * height as usize * 4;
             // SAFETY: CEF guarantees `buffer` holds width*height BGRA pixels
             // for the duration of this call.
@@ -184,26 +187,47 @@ wrap_render_handler! {
             let shared = &mut *shared;
             // <select> dropdowns arrive as a separate PET_POPUP buffer that
             // the view draws on top of the page at `popup_rect`.
-            let slot = if type_ == PaintElementType::POPUP {
+            let (w, h) = (width as u32, height as u32);
+            let full = Rect { x: 0, y: 0, width, height };
+            let mut copied = 0;
+            if type_ == PaintElementType::POPUP {
+                // Small; always copied whole.
                 shared.popup_dirty = true;
-                &mut shared.popup_frame
+                shared.popup_frame = Some(PaintedFrame { width: w, height: h, bgra: bytes.to_vec() });
+                copied = len;
             } else {
                 shared.frame_dirty = true;
-                &mut shared.frame
-            };
-            match slot {
-                Some(f) if f.width == width as u32 && f.height == height as u32 => {
-                    f.bgra.copy_from_slice(bytes);
-                }
-                slot => {
-                    *slot = Some(PaintedFrame {
-                        width: width as u32,
-                        height: height as u32,
-                        bgra: bytes.to_vec(),
-                    });
+                match &mut shared.frame {
+                    // Same size: copy only the rows of each dirty rect.
+                    Some(f) if f.width == w && f.height == h => {
+                        let stride = w as usize * 4;
+                        for r in dirty_rects.unwrap_or(std::slice::from_ref(&full)) {
+                            let Some(r) = clamp_rect(r, w, h) else { continue };
+                            let (x0, row_len) = (r.x as usize * 4, r.width as usize * 4);
+                            if r.width as u32 == w {
+                                // Full-width band: one contiguous copy.
+                                let (a, b) = (r.y as usize * stride, (r.y + r.height) as usize * stride);
+                                f.bgra[a..b].copy_from_slice(&bytes[a..b]);
+                            } else {
+                                for y in r.y as usize..(r.y + r.height) as usize {
+                                    let at = y * stride + x0;
+                                    f.bgra[at..at + row_len].copy_from_slice(&bytes[at..at + row_len]);
+                                }
+                            }
+                            copied += row_len * r.height as usize;
+                            shared.dirty.push(r);
+                        }
+                    }
+                    slot => {
+                        *slot = Some(PaintedFrame { width: w, height: h, bgra: bytes.to_vec() });
+                        shared.dirty.clear();
+                        shared.dirty.push(full);
+                        copied = len;
+                    }
                 }
             }
             shared.generation += 1;
+            crate::perf::paint(started.elapsed(), copied);
         }
     }
 }
@@ -415,4 +439,18 @@ fn cursor_style(t: CursorType) -> gpui::CursorStyle {
         CursorType::NONE => C::None,
         _ => C::Arrow,
     }
+}
+
+/// Intersect a CEF dirty rect with the frame; `None` if empty.
+fn clamp_rect(r: &Rect, w: u32, h: u32) -> Option<Rect> {
+    let x0 = r.x.clamp(0, w as i32);
+    let y0 = r.y.clamp(0, h as i32);
+    let x1 = (r.x + r.width).clamp(0, w as i32);
+    let y1 = (r.y + r.height).clamp(0, h as i32);
+    (x1 > x0 && y1 > y0).then(|| Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
 }

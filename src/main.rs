@@ -7,6 +7,7 @@
 mod browser_view;
 mod cef_app;
 mod keys;
+mod perf;
 mod x11;
 
 use browser_view::{BrowserView, Mode};
